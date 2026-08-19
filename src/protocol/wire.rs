@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 // ---------------------------------------------------------------------------
 
 /// Current protocol version. Bumped when wire format changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// Maximum allowed frame payload size (2 MB). Frames larger than this are
 /// rejected to prevent denial-of-service via oversized length prefixes.
@@ -434,6 +434,11 @@ pub enum ClientMessage {
         /// Stable logical controller identity used to replace only this
         /// controller's stale connection.
         controller_id: Option<String>,
+        /// Opaque compare-and-swap token for the claim this reconnect intends
+        /// to replace.
+        replace_claim_token: Option<u64>,
+        /// Monotonic attempt generation scoped to the controller identity.
+        controller_generation: Option<u64>,
         /// Optional lease requested by a bridge client.
         lease_ms: Option<u64>,
     },
@@ -485,6 +490,8 @@ pub enum TerminalSessionCloseCode {
     TerminalGone,
     HelperHeartbeatExpired,
     HelperStdinClosed,
+    HelperOutputStalled,
+    ClaimTokenMismatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -794,6 +801,7 @@ pub enum ServerMessage {
     TerminalSessionReady {
         mode: TerminalSessionMode,
         effective_lease_ms: Option<u64>,
+        claim_token: Option<u64>,
     },
 
     /// Full round-trip acknowledgement for a terminal-session heartbeat.
@@ -1182,6 +1190,8 @@ mod tests {
                 target: "w1:p1".to_owned(),
                 takeover: false,
                 controller_id: None,
+                replace_claim_token: None,
+                controller_generation: None,
                 lease_ms: None,
             }),
             9
@@ -1238,7 +1248,7 @@ mod tests {
             ],
         };
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
-        // Freeze the protocol 20 input envelope before it is published.
+        // Freeze the input envelope carried forward into protocol 22.
         assert_eq!(
             encoded,
             vec![
@@ -1407,6 +1417,8 @@ mod tests {
             target: "w1:p1".to_owned(),
             takeover: true,
             controller_id: None,
+            replace_claim_token: None,
+            controller_generation: None,
             lease_ms: None,
         };
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
@@ -1436,6 +1448,7 @@ mod tests {
             ServerMessage::TerminalSessionReady {
                 mode: TerminalSessionMode::Control,
                 effective_lease_ms: Some(20_000),
+                claim_token: Some(7),
             },
             ServerMessage::TerminalSessionHeartbeatAck { nonce: 42 },
             ServerMessage::TerminalSessionClosed {

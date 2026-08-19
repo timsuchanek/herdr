@@ -159,13 +159,18 @@ lease, then send idle heartbeats:
 herdr terminal session control w1:p1 --controller-id "$CONTROLLER_ID" --lease-ms 20000 --cols 120 --rows 40
 ```
 
-Leased streams announce acquisition with `terminal.ready`, acknowledge
+Leased streams announce acquisition with `terminal.ready` and a control
+`claim_token`, acknowledge
 `terminal.heartbeat` nonces, split large frames into bounded chunks, and close
 with machine-readable reason codes. Consumers acknowledge every received chunk
 with `terminal.output_ack`, keeping at most one chunk ahead of priority control
-messages. A new connection with the same non-empty
-controller identity atomically replaces its stale predecessor; a different
-controller remains protected unless takeover is explicit.
+messages. Persist the last ready token and pass it as
+`--replace-claim-token TOKEN` on reconnect. Persist a monotonically increasing
+attempt number before each dial and pass it as `--controller-generation N`.
+A connection with the same non-empty controller identity can atomically replace
+the exact claim named by that token or an older generation; delayed older
+attempts and different controllers remain protected unless takeover is
+explicit.
 
 ## Single-process escape hatch
 

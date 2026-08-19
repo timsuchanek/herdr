@@ -376,6 +376,8 @@ pub(crate) enum ServerEvent {
         target: String,
         takeover: bool,
         controller_id: Option<String>,
+        replace_claim_token: Option<u64>,
+        controller_generation: Option<u64>,
         lease_ms: Option<u64>,
     },
     ClientTerminalSessionHeartbeat {
@@ -921,12 +923,16 @@ fn client_read_loop(
                 target,
                 takeover,
                 controller_id,
+                replace_claim_token,
+                controller_generation,
                 lease_ms,
             } => ServerEvent::ClientControlTerminal {
                 client_id,
                 target,
                 takeover,
                 controller_id,
+                replace_claim_token,
+                controller_generation,
                 lease_ms,
             },
             ClientMessage::TerminalSessionHeartbeat { nonce } => {

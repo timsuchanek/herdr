@@ -2,10 +2,12 @@
 
 ## Unreleased
 
+### Added
+- Leased terminal sessions now support controller identities, compare-and-swap claim tokens, ordered reconnect generations, heartbeat acknowledgements, bounded prioritized frame output, structured closure reasons, and read-only ownership/lease diagnostics through `terminal.session.list` and `herdr server terminal-sessions`.
+
 ## [0.8.2] - 2026-08-19
 
 ### Added
-- Leased terminal sessions now support controller identities, heartbeat acknowledgements, bounded frame chunks, structured closure reasons, and read-only ownership/lease diagnostics through `terminal.session.list` and `herdr server terminal-sessions`.
 - CLI help now points coding agents to Herdr's plain-text guide, documentation index, and built-in control skill.
 - Added Qwen Code detection for idle, working, and user-confirmation states, plus optional native session restore. (#2730, #2743)
 - Herdr now keeps the outer terminal window title in sync with the session through `ui.window_title`, so window managers and terminal tab bars show the active workspace and the host the panes actually run on. (#2627, thanks @dhh)

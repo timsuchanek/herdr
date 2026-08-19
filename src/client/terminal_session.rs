@@ -16,6 +16,12 @@ use crate::protocol::{
 const FRAME_CHUNK_BYTES: usize = 16 * 1024;
 const MIN_LEASE: Duration = Duration::from_secs(10);
 const MAX_LEASE: Duration = Duration::from_secs(5 * 60);
+const OUTPUT_ACK_TIMEOUT: Duration = Duration::from_secs(4);
+const OUTPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
+
+mod output_mailbox;
+
+use output_mailbox::{FrameDisposition, OutputItem, OutputMailbox};
 
 #[derive(Clone)]
 pub(super) struct SessionLiveness {
@@ -77,6 +83,39 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[derive(Clone, Default)]
+struct OutputSupervisor {
+    deadline: Arc<Mutex<Option<Instant>>>,
+}
+
+impl OutputSupervisor {
+    fn write_json_line(
+        &self,
+        stdout: &mut impl Write,
+        value: &serde_json::Value,
+    ) -> io::Result<()> {
+        *lock(&self.deadline) = Some(Instant::now() + OUTPUT_WRITE_TIMEOUT);
+        let result = write_json_line(stdout, value);
+        *lock(&self.deadline) = None;
+        result
+    }
+
+    fn spawn_watchdog(&self, liveness: SessionLiveness) {
+        let state = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let expired = lock(&state.deadline).is_some_and(|deadline| Instant::now() >= deadline);
+            if !expired {
+                continue;
+            }
+            liveness.best_effort_send(&ClientMessage::TerminalSessionDetach {
+                code: TerminalSessionCloseCode::HelperOutputStalled,
+            });
+            std::process::exit(1);
+        });
+    }
+}
+
 struct FrameOutput {
     seq: u64,
     width: u16,
@@ -124,10 +163,22 @@ pub(super) fn write_leased_output(
     liveness: SessionLiveness,
     output_ack_rx: mpsc::Receiver<OutputAck>,
 ) -> io::Result<()> {
-    let (control_tx, control_rx) = mpsc::sync_channel::<serde_json::Value>(32);
-    let (frame_tx, frame_rx) = mpsc::sync_channel::<FrameOutput>(1);
-    let writer = std::thread::spawn(move || output_writer(control_rx, frame_rx, output_ack_rx));
-    let mut awaiting_full_frame = false;
+    let mailbox = OutputMailbox::shared();
+    let output_supervisor = OutputSupervisor::default();
+    output_supervisor.spawn_watchdog(liveness.clone());
+    let writer_mailbox = Arc::clone(&mailbox);
+    let writer_liveness = liveness.clone();
+    let writer_supervisor = output_supervisor.clone();
+    let writer = std::thread::spawn(move || {
+        let result = output_writer(writer_mailbox, output_ack_rx, writer_supervisor);
+        if result.is_err() {
+            writer_liveness.best_effort_send(&ClientMessage::TerminalSessionDetach {
+                code: TerminalSessionCloseCode::HelperOutputStalled,
+            });
+            std::process::exit(1);
+        }
+        result
+    });
     let mut acquired = false;
     let mut frame_before_ready: Option<FrameOutput> = None;
 
@@ -139,48 +190,66 @@ pub(super) fn write_leased_output(
                     frame_before_ready = Some(frame);
                     continue;
                 }
-                if queue_frame(&frame_tx, &mut awaiting_full_frame, frame) {
+                if mailbox.push_frame(frame) == FrameDisposition::RequestResync {
                     liveness.send(&ClientMessage::TerminalSessionResync)?;
                 }
             }
             Ok(ServerMessage::TerminalSessionReady {
                 mode,
                 effective_lease_ms,
+                claim_token,
             }) => {
                 acquired = true;
                 if let Some(lease_ms) = effective_lease_ms {
                     liveness.set_effective_lease(lease_ms);
                 }
-                let _ = control_tx.send(serde_json::json!({
+                if !mailbox.push_control(serde_json::json!({
                     "type": "terminal.ready",
                     "mode": mode,
                     "lease_ms": effective_lease_ms,
-                }));
+                    "claim_token": claim_token,
+                })) {
+                    break Err(io::Error::other(
+                        "terminal session control output queue is full",
+                    ));
+                }
                 if let Some(frame) = frame_before_ready.take() {
-                    if queue_frame(&frame_tx, &mut awaiting_full_frame, frame) {
+                    if mailbox.push_frame(frame) == FrameDisposition::RequestResync {
                         liveness.send(&ClientMessage::TerminalSessionResync)?;
                     }
                 }
             }
             Ok(ServerMessage::TerminalSessionHeartbeatAck { nonce }) => {
-                let _ = control_tx.send(serde_json::json!({
+                if !mailbox.push_control(serde_json::json!({
                     "type": "terminal.heartbeat_ack",
                     "nonce": nonce,
-                }));
+                })) {
+                    break Err(io::Error::other(
+                        "terminal session control output queue is full",
+                    ));
+                }
             }
             Ok(ServerMessage::TerminalSessionClosed { code, reason }) => {
-                let _ = control_tx.send(serde_json::json!({
+                if !mailbox.push_control(serde_json::json!({
                     "type": "terminal.closed",
                     "code": code,
                     "reason": reason,
-                }));
+                })) {
+                    break Err(io::Error::other(
+                        "terminal session control output queue is full",
+                    ));
+                }
                 break Ok(());
             }
             Ok(ServerMessage::ServerShutdown { reason }) => {
-                let _ = control_tx.send(serde_json::json!({
+                if !mailbox.push_control(serde_json::json!({
                     "type": "terminal.closed",
                     "reason": reason,
-                }));
+                })) {
+                    break Err(io::Error::other(
+                        "terminal session control output queue is full",
+                    ));
+                }
                 break Ok(());
             }
             Ok(ServerMessage::Graphics { .. }) => {}
@@ -189,87 +258,51 @@ pub(super) fn write_leased_output(
             Err(error) => break Err(io::Error::other(error.to_string())),
         }
     };
-    drop(control_tx);
-    drop(frame_tx);
+    mailbox.close();
     let writer_result = writer
         .join()
-        .map_err(|_| io::Error::other("terminal session stdout writer panicked"));
+        .map_err(|_| io::Error::other("terminal session stdout writer panicked"))?;
     result.and(writer_result)
 }
 
-fn queue_frame(
-    frame_tx: &mpsc::SyncSender<FrameOutput>,
-    awaiting_full_frame: &mut bool,
-    frame: FrameOutput,
-) -> bool {
-    if *awaiting_full_frame && !frame.full {
-        return false;
-    }
-    let full = frame.full;
-    match frame_tx.try_send(frame) {
-        Ok(()) => {
-            if full {
-                *awaiting_full_frame = false;
-            }
-            false
-        }
-        Err(mpsc::TrySendError::Full(_)) => {
-            let request_resync = !*awaiting_full_frame;
-            *awaiting_full_frame = true;
-            request_resync
-        }
-        Err(mpsc::TrySendError::Disconnected(_)) => false,
-    }
-}
-
 fn output_writer(
-    control_rx: mpsc::Receiver<serde_json::Value>,
-    frame_rx: mpsc::Receiver<FrameOutput>,
+    mailbox: Arc<OutputMailbox>,
     output_ack_rx: mpsc::Receiver<OutputAck>,
-) {
+    output_supervisor: OutputSupervisor,
+) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    output_writer_to(&mut stdout, control_rx, frame_rx, output_ack_rx);
+    output_writer_to(&mut stdout, mailbox, output_ack_rx, &output_supervisor)
 }
 
 fn output_writer_to(
     stdout: &mut impl Write,
-    control_rx: mpsc::Receiver<serde_json::Value>,
-    frame_rx: mpsc::Receiver<FrameOutput>,
+    mailbox: Arc<OutputMailbox>,
     output_ack_rx: mpsc::Receiver<OutputAck>,
-) {
+    output_supervisor: &OutputSupervisor,
+) -> io::Result<()> {
     loop {
-        while let Ok(control) = control_rx.try_recv() {
-            if write_json_line(&mut *stdout, &control).is_err() {
-                return;
+        match mailbox.next() {
+            OutputItem::Control(control) => {
+                output_supervisor.write_json_line(stdout, &control)?;
             }
-        }
-        let frame = match frame_rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(frame) => frame,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                while let Ok(control) = control_rx.try_recv() {
-                    if write_json_line(&mut *stdout, &control).is_err() {
-                        return;
-                    }
+            OutputItem::Frame(frame) => {
+                write_frame(stdout, &mailbox, &output_ack_rx, output_supervisor, frame)?;
+            }
+            OutputItem::Closed => {
+                while let Some(control) = mailbox.try_control() {
+                    output_supervisor.write_json_line(stdout, &control)?;
                 }
-                return;
+                return Ok(());
             }
-        };
-        while let Ok(control) = control_rx.try_recv() {
-            if write_json_line(&mut *stdout, &control).is_err() {
-                return;
-            }
-        }
-        if write_frame(&mut *stdout, &control_rx, &output_ack_rx, frame).is_err() {
-            return;
         }
     }
 }
 
 fn write_frame(
     stdout: &mut impl Write,
-    control_rx: &mpsc::Receiver<serde_json::Value>,
+    mailbox: &OutputMailbox,
     output_ack_rx: &mpsc::Receiver<OutputAck>,
+    output_supervisor: &OutputSupervisor,
     frame: FrameOutput,
 ) -> io::Result<()> {
     if frame.bytes.len() > MAX_FRAME_SIZE {
@@ -278,7 +311,7 @@ fn write_frame(
             "terminal frame exceeds limit",
         ));
     }
-    write_json_line(
+    output_supervisor.write_json_line(
         stdout,
         &serde_json::json!({
             "type": "terminal.frame.start",
@@ -290,10 +323,10 @@ fn write_frame(
         }),
     )?;
     for (index, chunk) in frame.bytes.chunks(FRAME_CHUNK_BYTES).enumerate() {
-        while let Ok(control) = control_rx.try_recv() {
-            write_json_line(stdout, &control)?;
+        while let Some(control) = mailbox.try_control() {
+            output_supervisor.write_json_line(stdout, &control)?;
         }
-        write_json_line(
+        output_supervisor.write_json_line(
             stdout,
             &serde_json::json!({
                 "type": "terminal.frame.chunk",
@@ -302,9 +335,17 @@ fn write_frame(
                 "bytes": B64.encode(chunk),
             }),
         )?;
-        wait_for_output_ack(stdout, control_rx, output_ack_rx, frame.seq, index)?;
+        wait_for_output_ack(
+            stdout,
+            mailbox,
+            output_ack_rx,
+            output_supervisor,
+            frame.seq,
+            index,
+            OUTPUT_ACK_TIMEOUT,
+        )?;
     }
-    write_json_line(
+    output_supervisor.write_json_line(
         stdout,
         &serde_json::json!({ "type": "terminal.frame.end", "seq": frame.seq }),
     )
@@ -312,25 +353,26 @@ fn write_frame(
 
 fn wait_for_output_ack(
     stdout: &mut impl Write,
-    control_rx: &mpsc::Receiver<serde_json::Value>,
+    mailbox: &OutputMailbox,
     output_ack_rx: &mpsc::Receiver<OutputAck>,
+    output_supervisor: &OutputSupervisor,
     seq: u64,
     index: usize,
+    timeout: Duration,
 ) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
-        loop {
-            match control_rx.try_recv() {
-                Ok(control) => write_json_line(stdout, &control)?,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "terminal session control output closed",
-                    ));
-                }
-            }
+        while let Some(control) = mailbox.try_control() {
+            output_supervisor.write_json_line(stdout, &control)?;
         }
-        match output_ack_rx.recv_timeout(Duration::from_millis(10)) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "terminal session output acknowledgement timed out",
+            ));
+        }
+        match output_ack_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
             Ok(ack) if ack.seq == seq && ack.index == index => return Ok(()),
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {

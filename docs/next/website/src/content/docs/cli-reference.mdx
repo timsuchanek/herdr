@@ -324,7 +324,7 @@ Use `pane send-text`, `pane send-keys`, `pane run`, and `terminal attach` for or
 
 ```bash
 herdr terminal attach <terminal_id> [--takeover]
-herdr terminal session control <target> [--takeover] [--controller-id ID] [--lease-ms N] [--cols N] [--rows N]
+herdr terminal session control <target> [--takeover] [--controller-id ID --lease-ms N] [--replace-claim-token N] [--controller-generation N] [--cols N] [--rows N]
 herdr terminal session observe <target> [--lease-ms N] [--cols N] [--rows N]
 herdr terminal title set <title>
 herdr terminal title clear
@@ -340,7 +340,12 @@ a time; use `--takeover` to replace it.
 Bridges can opt into reconnect-safe sessions with both `--controller-id` and
 `--lease-ms`. The server returns `terminal.ready`, acknowledges
 `terminal.heartbeat` commands, and emits machine-readable `terminal.closed`
-codes. Frames use interruptible `terminal.frame.start`, `.chunk`, and `.end`
+codes. A successful control-ready record includes a `claim_token`; pass it back
+as `--replace-claim-token` on the next connection so only the current owner can
+replace that claim. Reconnecting bridges should also persist a monotonically
+increasing attempt number and send `--controller-generation`; the server uses
+it to reject delayed older attempts and recover if a newer ready record was
+lost. Frames use interruptible `terminal.frame.start`, `.chunk`, and `.end`
 envelopes for leased sessions. After consuming each chunk, send
 `{"type":"terminal.output_ack","seq":N,"index":N}`; the helper keeps exactly
 one chunk in flight so heartbeat acknowledgements cannot sit behind frame

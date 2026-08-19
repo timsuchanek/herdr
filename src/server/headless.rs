@@ -2026,6 +2026,7 @@ impl HeadlessServer {
                 ServerMessage::TerminalSessionReady {
                     mode: crate::protocol::TerminalSessionMode::Observe,
                     effective_lease_ms,
+                    claim_token: None,
                 },
             );
         }
@@ -2038,6 +2039,8 @@ impl HeadlessServer {
         target: String,
         takeover: bool,
         controller_id: Option<String>,
+        replace_claim_token: Option<u64>,
+        controller_generation: Option<u64>,
         lease_ms: Option<u64>,
     ) -> bool {
         let Some(terminal_id) = self.resolve_terminal_session_target(client_id, &target, "control")
@@ -2045,7 +2048,15 @@ impl HeadlessServer {
             return false;
         };
 
-        self.attach_terminal_client(client_id, terminal_id, takeover, controller_id, lease_ms)
+        self.attach_terminal_client(
+            client_id,
+            terminal_id,
+            takeover,
+            controller_id,
+            replace_claim_token,
+            controller_generation,
+            lease_ms,
+        )
     }
 
     fn handle_terminal_attach_scroll(
@@ -2936,6 +2947,8 @@ impl HeadlessServer {
         terminal_id: String,
         takeover: bool,
         controller_id: Option<String>,
+        replace_claim_token: Option<u64>,
+        controller_generation: Option<u64>,
         lease_ms: Option<u64>,
     ) -> bool {
         if !self.client_is_pending_terminal_mode(client_id) {
@@ -2944,6 +2957,22 @@ impl HeadlessServer {
                 ServerMessage::ServerShutdown {
                     reason: Some(
                         "terminal attach failed: connection is not pending terminal attach"
+                            .to_owned(),
+                    ),
+                },
+            );
+            self.remove_client_and_resize_if_needed(client_id);
+            return false;
+        }
+        if (controller_id.is_some() && lease_ms.is_none())
+            || ((replace_claim_token.is_some() || controller_generation.is_some())
+                && controller_id.is_none())
+        {
+            self.send_to_client(
+                client_id,
+                ServerMessage::ServerShutdown {
+                    reason: Some(
+                        "terminal session controller identity, lease, and reconnect claim are inconsistent"
                             .to_owned(),
                     ),
                 },
@@ -2983,17 +3012,28 @@ impl HeadlessServer {
         }
 
         let structured = controller_id.is_some() || lease_ms.is_some();
-        match self
-            .terminal_sessions
-            .claim_control(&terminal_id, client_id, controller_id, takeover)
-        {
-            crate::server::terminal_sessions::ControlClaimOutcome::Denied { .. } => {
-                info!(client_id, terminal_id = %terminal_id, code = "owned_by_other", "terminal session ownership transition");
+        let claim_token = match self.terminal_sessions.claim_control(
+            &terminal_id,
+            client_id,
+            controller_id,
+            replace_claim_token,
+            controller_generation,
+            takeover,
+        ) {
+            crate::server::terminal_sessions::ControlClaimOutcome::Denied {
+                same_identity, ..
+            } => {
+                let code = if same_identity {
+                    crate::protocol::TerminalSessionCloseCode::ClaimTokenMismatch
+                } else {
+                    crate::protocol::TerminalSessionCloseCode::OwnedByOther
+                };
+                info!(client_id, terminal_id = %terminal_id, ?code, "terminal session ownership transition");
                 self.send_to_client(
                     client_id,
                     if structured {
                         ServerMessage::TerminalSessionClosed {
-                            code: crate::protocol::TerminalSessionCloseCode::OwnedByOther,
+                            code,
                             reason: Some(format!("terminal {terminal_id} already has a controller")),
                         }
                     } else {
@@ -3011,6 +3051,7 @@ impl HeadlessServer {
                 client_id: existing_owner,
                 code,
                 structured: existing_structured,
+                claim_token,
             } => {
                 info!(client_id, existing_owner, terminal_id = %terminal_id, ?code, "terminal session ownership transition");
                 self.send_to_client(
@@ -3032,9 +3073,12 @@ impl HeadlessServer {
                     },
                 );
                 self.remove_client_and_resize_with_transition(existing_owner, code);
+                claim_token
             }
-            crate::server::terminal_sessions::ControlClaimOutcome::Granted => {}
-        }
+            crate::server::terminal_sessions::ControlClaimOutcome::Granted { claim_token } => {
+                claim_token
+            }
+        };
 
         let stamp = self.allocate_activity_stamp();
         let Some(client) = self.clients.get_mut(&client_id) else {
@@ -3079,6 +3123,7 @@ impl HeadlessServer {
                 ServerMessage::TerminalSessionReady {
                     mode: crate::protocol::TerminalSessionMode::Control,
                     effective_lease_ms,
+                    claim_token: Some(claim_token),
                 },
             );
         }
@@ -3258,7 +3303,15 @@ impl HeadlessServer {
                 client_id,
                 terminal_id,
                 takeover,
-            } => self.attach_terminal_client(client_id, terminal_id, takeover, None, None),
+            } => self.attach_terminal_client(
+                client_id,
+                terminal_id,
+                takeover,
+                None,
+                None,
+                None,
+                None,
+            ),
             ServerEvent::ClientObserveTerminal {
                 client_id,
                 target,
@@ -3269,8 +3322,18 @@ impl HeadlessServer {
                 target,
                 takeover,
                 controller_id,
+                replace_claim_token,
+                controller_generation,
                 lease_ms,
-            } => self.control_terminal_client(client_id, target, takeover, controller_id, lease_ms),
+            } => self.control_terminal_client(
+                client_id,
+                target,
+                takeover,
+                controller_id,
+                replace_claim_token,
+                controller_generation,
+                lease_ms,
+            ),
             ServerEvent::ClientTerminalSessionHeartbeat { client_id, nonce } => {
                 if self.terminal_sessions.renew(client_id, Instant::now()) {
                     self.send_to_client(
@@ -3290,6 +3353,20 @@ impl HeadlessServer {
                 }
             }
             ServerEvent::ClientTerminalSessionDetach { client_id, code } => {
+                let code = match code {
+                    crate::protocol::TerminalSessionCloseCode::Detached
+                    | crate::protocol::TerminalSessionCloseCode::HelperHeartbeatExpired
+                    | crate::protocol::TerminalSessionCloseCode::HelperStdinClosed
+                    | crate::protocol::TerminalSessionCloseCode::HelperOutputStalled => code,
+                    _ => {
+                        warn!(
+                            client_id,
+                            ?code,
+                            "ignored server-only terminal session detach code"
+                        );
+                        crate::protocol::TerminalSessionCloseCode::Detached
+                    }
+                };
                 info!(client_id, ?code, "terminal session helper detached");
                 self.send_to_client(
                     client_id,
@@ -3310,6 +3387,9 @@ impl HeadlessServer {
                 row,
                 modifiers,
             } => {
+                if !self.clients.contains_key(&client_id) {
+                    return false;
+                }
                 self.terminal_sessions.renew(client_id, Instant::now());
                 self.handle_terminal_attach_scroll(
                     client_id, source, direction, lines, column, row, modifiers,
@@ -3353,6 +3433,9 @@ impl HeadlessServer {
                     );
                     return false;
                 }
+                if !self.clients.contains_key(&client_id) {
+                    return false;
+                }
                 self.terminal_sessions.renew(client_id, Instant::now());
                 debug!(client_id, len = data.len(), "client input received");
                 if let Some(ClientConnection {
@@ -3394,6 +3477,10 @@ impl HeadlessServer {
                     );
                     return false;
                 }
+                if !self.clients.contains_key(&client_id) {
+                    return false;
+                }
+                self.terminal_sessions.renew(client_id, Instant::now());
                 debug!(
                     client_id,
                     len = events.len(),
@@ -6943,6 +7030,8 @@ next_tab = ""
                         target: public_pane_id,
                         takeover: false,
                         controller_id: None,
+                        replace_claim_token: None,
+                        controller_generation: None,
                         lease_ms: None,
                     })
                 );
@@ -7000,6 +7089,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: None,
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: None,
                 })
             );
@@ -7025,6 +7116,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: None,
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: None,
                 })
             );
@@ -7036,6 +7129,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: None,
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: None,
                 })
             );
@@ -7056,6 +7151,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: None,
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: None,
                 })
             );
@@ -7067,6 +7164,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: true,
                     controller_id: None,
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: None,
                 })
             );
@@ -7087,6 +7186,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: Some("mirror-a".into()),
+                    replace_claim_token: None,
+                    controller_generation: Some(1),
                     lease_ms: Some(20_000),
                 })
             );
@@ -7095,23 +7196,47 @@ next_tab = ""
                 ServerMessage::TerminalSessionReady {
                     mode: crate::protocol::TerminalSessionMode::Control,
                     effective_lease_ms: Some(20_000),
+                    claim_token: Some(1),
                 }
             ));
 
-            connect_pending_terminal_client(server, 8);
+            let stale_rx = connect_pending_terminal_client_with_control_rx(server, 8);
             assert!(
-                server.handle_server_event(ServerEvent::ClientControlTerminal {
+                !server.handle_server_event(ServerEvent::ClientControlTerminal {
                     client_id: 8,
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: Some("mirror-a".into()),
+                    replace_claim_token: Some(99),
+                    controller_generation: Some(1),
+                    lease_ms: Some(20_000),
+                })
+            );
+            assert!(matches!(
+                read_server_message(stale_rx.recv().expect("stale claim denial")),
+                ServerMessage::TerminalSessionClosed {
+                    code: crate::protocol::TerminalSessionCloseCode::ClaimTokenMismatch,
+                    ..
+                }
+            ));
+            assert_eq!(server.terminal_sessions.owner(&terminal_id_string), Some(7));
+
+            connect_pending_terminal_client(server, 9);
+            assert!(
+                server.handle_server_event(ServerEvent::ClientControlTerminal {
+                    client_id: 9,
+                    target: terminal_id_string.clone(),
+                    takeover: false,
+                    controller_id: Some("mirror-a".into()),
+                    replace_claim_token: Some(1),
+                    controller_generation: Some(2),
                     lease_ms: Some(20_000),
                 })
             );
 
             assert!(!server.clients.contains_key(&7));
-            assert!(server.clients.contains_key(&8));
-            assert_eq!(server.terminal_sessions.owner(&terminal_id_string), Some(8));
+            assert!(server.clients.contains_key(&9));
+            assert_eq!(server.terminal_sessions.owner(&terminal_id_string), Some(9));
             assert!(matches!(
                 read_server_message(first_rx.recv().expect("replacement closure")),
                 ServerMessage::TerminalSessionClosed {
@@ -7132,6 +7257,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: Some("mirror-a".into()),
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: Some(20_000),
                 })
             );
@@ -7147,6 +7274,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: Some("mirror-b".into()),
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: Some(20_000),
                 })
             );
@@ -7166,6 +7295,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: true,
                     controller_id: Some("mirror-b".into()),
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: Some(20_000),
                 })
             );
@@ -7205,6 +7336,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: Some("secret-controller-id".into()),
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: Some(20_000),
                 })
             );
@@ -7239,6 +7372,8 @@ next_tab = ""
                     target: terminal_id_string,
                     takeover: false,
                     controller_id: Some("mirror-a".into()),
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: Some(20_000),
                 })
             );
@@ -7271,6 +7406,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: Some("mirror-a".into()),
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: Some(10_000),
                 })
             );
@@ -7307,6 +7444,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: Some("mirror-a".into()),
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: Some(20_000),
                 })
             );
@@ -7340,6 +7479,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: None,
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: None,
                 })
             );
@@ -7376,6 +7517,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: None,
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: None,
                 })
             );
@@ -7409,6 +7552,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: None,
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: None,
                 })
             );
@@ -7432,6 +7577,8 @@ next_tab = ""
                     target: terminal_id_string.clone(),
                     takeover: false,
                     controller_id: Some("mirror-a".into()),
+                    replace_claim_token: None,
+                    controller_generation: None,
                     lease_ms: Some(20_000),
                 })
             );

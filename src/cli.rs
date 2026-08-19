@@ -42,7 +42,7 @@ mod worktree;
 const TERMINAL_SESSION_OBSERVE_USAGE: &str =
     "usage: herdr terminal session observe <target> [--lease-ms N] [--cols N] [--rows N]";
 const TERMINAL_SESSION_CONTROL_USAGE: &str =
-    "usage: herdr terminal session control <target> [--takeover] [--controller-id ID] [--lease-ms N] [--cols N] [--rows N]";
+    "usage: herdr terminal session control <target> [--takeover] [--controller-id ID] [--replace-claim-token N] [--controller-generation N] [--lease-ms N] [--cols N] [--rows N]";
 pub(crate) const AGENT_HELP_FOOTER: &str = concat!(
     "Are you an AI? Use these resources ONLY IF your task specifically asks you to:\n",
     "  Help a human understand or set up Herdr for the first time:\n",
@@ -569,6 +569,8 @@ fn terminal_session_control(args: &[String]) -> std::io::Result<i32> {
         options.target,
         options.takeover,
         options.controller_id,
+        options.replace_claim_token,
+        options.controller_generation,
         options.lease_ms,
         options.cols,
         options.rows,
@@ -596,12 +598,15 @@ fn terminal_session_observe(args: &[String]) -> std::io::Result<i32> {
     Ok(0)
 }
 
+#[derive(Debug)]
 struct TerminalSessionOptions {
     target: String,
     cols: u16,
     rows: u16,
     takeover: bool,
     controller_id: Option<String>,
+    replace_claim_token: Option<u64>,
+    controller_generation: Option<u64>,
     lease_ms: Option<u64>,
 }
 
@@ -627,6 +632,8 @@ fn parse_terminal_session_options(
     let mut rows = 40;
     let mut takeover = false;
     let mut controller_id = None;
+    let mut replace_claim_token = None;
+    let mut controller_generation = None;
     let mut lease_ms = None;
     let mut i = 1;
     while i < args.len() {
@@ -641,6 +648,39 @@ fn parse_terminal_session_options(
                     return Ok(Err(2));
                 };
                 controller_id = Some(value.clone());
+                i += 2;
+            }
+            "--replace-claim-token" if allow_takeover => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{usage}");
+                    return Ok(Err(2));
+                };
+                replace_claim_token = Some(value.parse::<u64>().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "--replace-claim-token must be an integer",
+                    )
+                })?);
+                i += 2;
+            }
+            "--controller-generation" if allow_takeover => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{usage}");
+                    return Ok(Err(2));
+                };
+                let parsed = value.parse::<u64>().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "--controller-generation must be an integer",
+                    )
+                })?;
+                if parsed == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "--controller-generation must be greater than 0",
+                    ));
+                }
+                controller_generation = Some(parsed);
                 i += 2;
             }
             "--lease-ms" => {
@@ -691,12 +731,33 @@ fn parse_terminal_session_options(
         }
     }
 
+    if controller_id.is_some() && lease_ms.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--controller-id requires --lease-ms",
+        ));
+    }
+    if replace_claim_token.is_some() && controller_id.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--replace-claim-token requires --controller-id",
+        ));
+    }
+    if controller_generation.is_some() && controller_id.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--controller-generation requires --controller-id",
+        ));
+    }
+
     Ok(Ok(TerminalSessionOptions {
         target: target.clone(),
         cols,
         rows,
         takeover,
         controller_id,
+        replace_claim_token,
+        controller_generation,
         lease_ms,
     }))
 }
@@ -1062,7 +1123,9 @@ fn print_config_help() {
 fn print_terminal_help() {
     eprintln!("herdr terminal commands:");
     eprintln!("  herdr terminal attach <terminal_id> [--takeover]");
-    eprintln!("  herdr terminal session control <target> [--takeover] [--cols N] [--rows N]");
+    eprintln!(
+        "  herdr terminal session control <target> [--takeover] [--controller-id ID --lease-ms N] [--replace-claim-token N] [--controller-generation N] [--cols N] [--rows N]"
+    );
     eprintln!("  herdr terminal session observe <target> [--cols N] [--rows N]");
     eprintln!("  herdr terminal title set <title>");
     eprintln!("  herdr terminal title clear");
@@ -1084,6 +1147,63 @@ fn _print_json<T: Serialize>(value: &T) {
 
 #[cfg(test)]
 mod tests {
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn structured_terminal_control_requires_controller_and_lease_as_a_pair() {
+        let controller_only = super::parse_terminal_session_options(
+            &args(&["w1:p1", "--controller-id", "mirror"]),
+            super::TERMINAL_SESSION_CONTROL_USAGE,
+            "control",
+            true,
+        )
+        .unwrap_err();
+        assert!(controller_only.to_string().contains("requires --lease-ms"));
+
+        let lease_only = super::parse_terminal_session_options(
+            &args(&["w1:p1", "--lease-ms", "20000"]),
+            super::TERMINAL_SESSION_CONTROL_USAGE,
+            "control",
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lease_only.controller_id, None);
+        assert_eq!(lease_only.lease_ms, Some(20_000));
+    }
+
+    #[test]
+    fn replacement_claim_token_requires_controller_identity() {
+        let error = super::parse_terminal_session_options(
+            &args(&["w1:p1", "--replace-claim-token", "7", "--lease-ms", "20000"]),
+            super::TERMINAL_SESSION_CONTROL_USAGE,
+            "control",
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("requires --controller-id"));
+    }
+
+    #[test]
+    fn controller_generation_requires_identity() {
+        let error = super::parse_terminal_session_options(
+            &args(&[
+                "w1:p1",
+                "--controller-generation",
+                "2",
+                "--lease-ms",
+                "20000",
+            ]),
+            super::TERMINAL_SESSION_CONTROL_USAGE,
+            "control",
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("requires --controller-id"));
+    }
+
     #[test]
     fn parses_channel_set_argument() {
         assert_eq!(

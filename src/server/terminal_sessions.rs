@@ -11,6 +11,8 @@ const MAX_LEASE: Duration = Duration::from_secs(5 * 60);
 struct ControllerClaim {
     client_id: u64,
     controller_id: Option<String>,
+    claim_token: u64,
+    controller_generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -21,14 +23,18 @@ struct SessionLease {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlClaimOutcome {
-    Granted,
+    Granted {
+        claim_token: u64,
+    },
     Replaced {
         client_id: u64,
         code: TerminalSessionCloseCode,
         structured: bool,
+        claim_token: u64,
     },
     Denied {
         client_id: u64,
+        same_identity: bool,
     },
 }
 
@@ -38,6 +44,7 @@ pub(crate) struct TerminalSessions {
     leases: HashMap<u64, SessionLease>,
     deadlines: BTreeSet<(Instant, u64)>,
     last_transitions: HashMap<String, TerminalSessionCloseCode>,
+    next_claim_token: u64,
 }
 
 impl TerminalSessions {
@@ -46,27 +53,42 @@ impl TerminalSessions {
         terminal_id: &str,
         client_id: u64,
         controller_id: Option<String>,
+        replace_claim_token: Option<u64>,
+        controller_generation: Option<u64>,
         takeover: bool,
     ) -> ControlClaimOutcome {
+        let controller_generation = controller_generation.filter(|generation| *generation > 0);
         let Some(existing) = self.claims.get(terminal_id) else {
+            let claim_token = self.allocate_claim_token();
             self.claims.insert(
                 terminal_id.to_owned(),
                 ControllerClaim {
                     client_id,
                     controller_id,
+                    claim_token,
+                    controller_generation,
                 },
             );
-            return ControlClaimOutcome::Granted;
+            return ControlClaimOutcome::Granted { claim_token };
         };
         if existing.client_id == client_id {
-            return ControlClaimOutcome::Granted;
+            return ControlClaimOutcome::Granted {
+                claim_token: existing.claim_token,
+            };
         }
         let same_identity = existing.controller_id.is_some()
             && controller_id.is_some()
             && existing.controller_id == controller_id;
-        if !same_identity && !takeover {
+        let expected_claim_matches = replace_claim_token == Some(existing.claim_token);
+        let generation_advances = match (controller_generation, existing.controller_generation) {
+            (Some(candidate), Some(existing)) => candidate > existing,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if (!same_identity || (!expected_claim_matches && !generation_advances)) && !takeover {
             return ControlClaimOutcome::Denied {
                 client_id: existing.client_id,
+                same_identity,
             };
         }
         let replaced = existing.client_id;
@@ -76,11 +98,14 @@ impl TerminalSessions {
         } else {
             TerminalSessionCloseCode::TakenOver
         };
+        let claim_token = self.allocate_claim_token();
         self.claims.insert(
             terminal_id.to_owned(),
             ControllerClaim {
                 client_id,
                 controller_id,
+                claim_token,
+                controller_generation,
             },
         );
         self.last_transitions.insert(terminal_id.to_owned(), code);
@@ -88,6 +113,7 @@ impl TerminalSessions {
             client_id: replaced,
             code,
             structured,
+            claim_token,
         }
     }
 
@@ -211,6 +237,11 @@ impl TerminalSessions {
         }
         self.deadlines.insert((lease.deadline, client_id));
     }
+
+    fn allocate_claim_token(&mut self) -> u64 {
+        self.next_claim_token = self.next_claim_token.wrapping_add(1).max(1);
+        self.next_claim_token
+    }
 }
 
 fn close_code_name(code: TerminalSessionCloseCode) -> &'static str {
@@ -223,6 +254,8 @@ fn close_code_name(code: TerminalSessionCloseCode) -> &'static str {
         TerminalSessionCloseCode::TerminalGone => "terminal_gone",
         TerminalSessionCloseCode::HelperHeartbeatExpired => "helper_heartbeat_expired",
         TerminalSessionCloseCode::HelperStdinClosed => "helper_stdin_closed",
+        TerminalSessionCloseCode::HelperOutputStalled => "helper_output_stalled",
+        TerminalSessionCloseCode::ClaimTokenMismatch => "claim_token_mismatch",
     }
 }
 
@@ -234,21 +267,73 @@ mod tests {
     fn same_identity_replaces_stale_but_different_identity_is_denied() {
         let mut sessions = TerminalSessions::default();
         assert_eq!(
-            sessions.claim_control("term", 1, Some("mirror-a".into()), false),
-            ControlClaimOutcome::Granted
+            sessions.claim_control("term", 1, Some("mirror-a".into()), None, Some(1), false),
+            ControlClaimOutcome::Granted { claim_token: 1 }
         );
         assert_eq!(
-            sessions.claim_control("term", 2, Some("mirror-b".into()), false),
-            ControlClaimOutcome::Denied { client_id: 1 }
+            sessions.claim_control("term", 2, Some("mirror-b".into()), None, Some(1), false),
+            ControlClaimOutcome::Denied {
+                client_id: 1,
+                same_identity: false,
+            }
         );
         assert_eq!(
-            sessions.claim_control("term", 3, Some("mirror-a".into()), false),
+            sessions.claim_control("term", 3, Some("mirror-a".into()), Some(1), Some(2), false),
             ControlClaimOutcome::Replaced {
                 client_id: 1,
                 code: TerminalSessionCloseCode::ReplacedStaleConnection,
                 structured: true,
+                claim_token: 2,
             }
         );
+    }
+
+    #[test]
+    fn delayed_same_identity_attempt_cannot_fence_the_newer_winner() {
+        let mut sessions = TerminalSessions::default();
+        assert_eq!(
+            sessions.claim_control("term", 1, Some("mirror-a".into()), None, Some(1), false),
+            ControlClaimOutcome::Granted { claim_token: 1 }
+        );
+        assert!(matches!(
+            sessions.claim_control("term", 2, Some("mirror-a".into()), Some(1), Some(2), false),
+            ControlClaimOutcome::Replaced {
+                client_id: 1,
+                claim_token: 2,
+                ..
+            }
+        ));
+        assert_eq!(
+            sessions.claim_control("term", 3, Some("mirror-a".into()), Some(1), Some(1), false),
+            ControlClaimOutcome::Denied {
+                client_id: 2,
+                same_identity: true,
+            }
+        );
+        sessions.remove_client(3, None);
+        assert_eq!(sessions.owner("term"), Some(2));
+    }
+
+    #[test]
+    fn newer_generation_recovers_when_the_previous_ready_token_was_lost() {
+        let mut sessions = TerminalSessions::default();
+        assert_eq!(
+            sessions.claim_control("term", 1, Some("mirror-a".into()), None, Some(1), false),
+            ControlClaimOutcome::Granted { claim_token: 1 }
+        );
+        assert!(matches!(
+            sessions.claim_control("term", 2, Some("mirror-a".into()), Some(1), Some(2), false,),
+            ControlClaimOutcome::Replaced { claim_token: 2, .. }
+        ));
+        assert!(matches!(
+            sessions.claim_control("term", 3, Some("mirror-a".into()), Some(1), Some(3), false,),
+            ControlClaimOutcome::Replaced {
+                client_id: 2,
+                claim_token: 3,
+                ..
+            }
+        ));
+        assert_eq!(sessions.owner("term"), Some(3));
     }
 
     #[test]
@@ -282,5 +367,36 @@ mod tests {
         assert!(sessions
             .lease_details(1, now + Duration::from_secs(11))
             .is_some());
+    }
+
+    #[test]
+    #[ignore = "manual terminal-session deadline scaling benchmark"]
+    fn lease_deadline_scaling_benchmark() {
+        const RENEWALS: usize = 200_000;
+        for clients in [1_u64, 15] {
+            let base = Instant::now();
+            let mut sessions = TerminalSessions::default();
+            for client_id in 1..=clients {
+                sessions.install_lease(client_id, Some(20_000), base);
+            }
+            let started = Instant::now();
+            for renewal in 0..RENEWALS {
+                let client_id = renewal as u64 % clients + 1;
+                let now = base + Duration::from_nanos(renewal as u64);
+                assert!(sessions.renew(client_id, now));
+                assert!(sessions.next_deadline().is_some());
+            }
+            let elapsed = started.elapsed();
+            assert_eq!(sessions.deadline_count(), clients as usize);
+            assert_eq!(
+                sessions.expire_due(base + Duration::from_secs(21)).len(),
+                clients as usize
+            );
+            println!(
+                "clients={clients} renewals={RENEWALS} elapsed_ns={} ns_per_renewal={}",
+                elapsed.as_nanos(),
+                elapsed.as_nanos() / RENEWALS as u128
+            );
+        }
     }
 }

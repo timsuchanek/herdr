@@ -981,6 +981,8 @@ pub fn run_terminal_session_control(
     target: String,
     takeover: bool,
     controller_id: Option<String>,
+    replace_claim_token: Option<u64>,
+    controller_generation: Option<u64>,
     lease_ms: Option<u64>,
     cols: u16,
     rows: u16,
@@ -997,6 +999,8 @@ pub fn run_terminal_session_control(
             target,
             takeover,
             controller_id,
+            replace_claim_token,
+            controller_generation,
             lease_ms,
         },
     )?;
