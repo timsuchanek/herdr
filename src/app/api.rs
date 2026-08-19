@@ -997,6 +997,16 @@ impl App {
                     },
                 }
             }
+            Method::TerminalSessionList(_) => {
+                let response = ErrorResponse {
+                    id: request.id,
+                    error: ErrorBody {
+                        code: "unsupported_in_app_mode".into(),
+                        message: "terminal session state is owned by the headless server".into(),
+                    },
+                };
+                return serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
+            }
             Method::NotificationShow(params) => {
                 return self.handle_notification_show(request.id, params);
             }

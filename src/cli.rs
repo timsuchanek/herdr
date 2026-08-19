@@ -40,9 +40,9 @@ mod workspace;
 mod worktree;
 
 const TERMINAL_SESSION_OBSERVE_USAGE: &str =
-    "usage: herdr terminal session observe <target> [--cols N] [--rows N]";
+    "usage: herdr terminal session observe <target> [--lease-ms N] [--cols N] [--rows N]";
 const TERMINAL_SESSION_CONTROL_USAGE: &str =
-    "usage: herdr terminal session control <target> [--takeover] [--cols N] [--rows N]";
+    "usage: herdr terminal session control <target> [--takeover] [--controller-id ID] [--lease-ms N] [--cols N] [--rows N]";
 pub(crate) const AGENT_HELP_FOOTER: &str = concat!(
     "Are you an AI? Use these resources ONLY IF your task specifically asks you to:\n",
     "  Help a human understand or set up Herdr for the first time:\n",
@@ -568,6 +568,8 @@ fn terminal_session_control(args: &[String]) -> std::io::Result<i32> {
     crate::client::run_terminal_session_control(
         options.target,
         options.takeover,
+        options.controller_id,
+        options.lease_ms,
         options.cols,
         options.rows,
     )?;
@@ -585,7 +587,12 @@ fn terminal_session_observe(args: &[String]) -> std::io::Result<i32> {
         Err(code) => return Ok(code),
     };
 
-    crate::client::run_terminal_session_observe(options.target, options.cols, options.rows)?;
+    crate::client::run_terminal_session_observe(
+        options.target,
+        options.lease_ms,
+        options.cols,
+        options.rows,
+    )?;
     Ok(0)
 }
 
@@ -594,6 +601,8 @@ struct TerminalSessionOptions {
     cols: u16,
     rows: u16,
     takeover: bool,
+    controller_id: Option<String>,
+    lease_ms: Option<u64>,
 }
 
 fn parse_terminal_session_options(
@@ -617,12 +626,42 @@ fn parse_terminal_session_options(
     let mut cols = 120;
     let mut rows = 40;
     let mut takeover = false;
+    let mut controller_id = None;
+    let mut lease_ms = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--takeover" if allow_takeover => {
                 takeover = true;
                 i += 1;
+            }
+            "--controller-id" if allow_takeover => {
+                let Some(value) = args.get(i + 1).filter(|value| !value.is_empty()) else {
+                    eprintln!("{usage}");
+                    return Ok(Err(2));
+                };
+                controller_id = Some(value.clone());
+                i += 2;
+            }
+            "--lease-ms" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{usage}");
+                    return Ok(Err(2));
+                };
+                let parsed = value.parse::<u64>().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "--lease-ms must be a positive integer",
+                    )
+                })?;
+                if parsed == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "--lease-ms must be greater than 0",
+                    ));
+                }
+                lease_ms = Some(parsed);
+                i += 2;
             }
             "--cols" => {
                 let Some(value) = args.get(i + 1) else {
@@ -657,6 +696,8 @@ fn parse_terminal_session_options(
         cols,
         rows,
         takeover,
+        controller_id,
+        lease_ms,
     }))
 }
 

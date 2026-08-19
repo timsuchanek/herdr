@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "protocol": 20,
+  "protocol": 21,
   "schema_version": 1,
   "schemas": {
     "error_response": {
@@ -4526,6 +4526,22 @@
         {
           "properties": {
             "method": {
+              "const": "terminal.session.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "notification.show",
               "type": "string"
             },
@@ -8658,6 +8674,25 @@
             },
             {
               "properties": {
+                "sessions": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/TerminalSessionInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "terminal_session_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "sessions"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "snapshot": {
                   "$ref": "#/schemas/success_response/$defs/SessionSnapshot"
                 },
@@ -9804,6 +9839,10 @@
             },
             "live_handoff": {
               "type": "boolean"
+            },
+            "terminal_session_reconnect_v1": {
+              "default": false,
+              "type": "boolean"
             }
           },
           "required": [
@@ -9924,6 +9963,53 @@
             "focused",
             "pane_count",
             "agent_status"
+          ],
+          "type": "object"
+        },
+        "TerminalSessionInfo": {
+          "properties": {
+            "controller_id_hash": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "effective_lease_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "has_controller": {
+              "type": "boolean"
+            },
+            "last_transition_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mode": {
+              "type": "string"
+            },
+            "remaining_lease_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "terminal_id",
+            "mode",
+            "has_controller"
           ],
           "type": "object"
         },

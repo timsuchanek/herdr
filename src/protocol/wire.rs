@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 // ---------------------------------------------------------------------------
 
 /// Current protocol version. Bumped when wire format changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// Maximum allowed frame payload size (2 MB). Frames larger than this are
 /// rejected to prevent denial-of-service via oversized length prefixes.
@@ -421,6 +421,8 @@ pub enum ClientMessage {
     ObserveTerminal {
         /// Pane, terminal, or agent target to observe.
         target: String,
+        /// Optional lease requested by a bridge client.
+        lease_ms: Option<u64>,
     },
 
     /// Switch this connection into writable terminal control mode.
@@ -429,6 +431,11 @@ pub enum ClientMessage {
         target: String,
         /// Replace an existing writable controller for this terminal.
         takeover: bool,
+        /// Stable logical controller identity used to replace only this
+        /// controller's stale connection.
+        controller_id: Option<String>,
+        /// Optional lease requested by a bridge client.
+        lease_ms: Option<u64>,
     },
 
     /// Result of the one armed Herdr-owned direct Kitty transmission.
@@ -449,6 +456,35 @@ pub enum ClientMessage {
 
     /// The direct command was written and flushed; terminal response timing starts now.
     GraphicsTransmissionStarted { transfer_id: u64, image_id: u32 },
+
+    /// Renew a leased terminal-session connection and request an acknowledgement.
+    TerminalSessionHeartbeat { nonce: u64 },
+
+    /// Request that the next terminal frame reset to a full baseline.
+    TerminalSessionResync,
+
+    /// Detach a terminal-session helper with a machine-readable local reason.
+    TerminalSessionDetach { code: TerminalSessionCloseCode },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalSessionMode {
+    Observe,
+    Control,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalSessionCloseCode {
+    OwnedByOther,
+    TakenOver,
+    ReplacedStaleConnection,
+    LeaseExpired,
+    Detached,
+    TerminalGone,
+    HelperHeartbeatExpired,
+    HelperStdinClosed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -753,6 +789,21 @@ pub enum ServerMessage {
 
     /// Suppress a direct command that expired before terminal delivery.
     GraphicsTransmissionRetired { transfer_id: u64, image_id: u32 },
+
+    /// Terminal-session ownership and optional lease were installed.
+    TerminalSessionReady {
+        mode: TerminalSessionMode,
+        effective_lease_ms: Option<u64>,
+    },
+
+    /// Full round-trip acknowledgement for a terminal-session heartbeat.
+    TerminalSessionHeartbeatAck { nonce: u64 },
+
+    /// Machine-readable terminal-session closure or ownership denial.
+    TerminalSessionClosed {
+        code: TerminalSessionCloseCode,
+        reason: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,6 +1173,7 @@ mod tests {
         assert_eq!(
             tag(&ClientMessage::ObserveTerminal {
                 target: "w1:p1".to_owned(),
+                lease_ms: None,
             }),
             8
         );
@@ -1129,6 +1181,8 @@ mod tests {
             tag(&ClientMessage::ControlTerminal {
                 target: "w1:p1".to_owned(),
                 takeover: false,
+                controller_id: None,
+                lease_ms: None,
             }),
             9
         );
@@ -1339,6 +1393,7 @@ mod tests {
     fn client_observe_terminal_roundtrip() {
         let msg = ClientMessage::ObserveTerminal {
             target: "w1:p1".to_owned(),
+            lease_ms: None,
         };
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
         let (decoded, _): (ClientMessage, _) =
@@ -1351,11 +1406,50 @@ mod tests {
         let msg = ClientMessage::ControlTerminal {
             target: "w1:p1".to_owned(),
             takeover: true,
+            controller_id: None,
+            lease_ms: None,
         };
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
         let (decoded, _): (ClientMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn terminal_session_reconnect_messages_roundtrip() {
+        let messages = [
+            ClientMessage::TerminalSessionHeartbeat { nonce: 42 },
+            ClientMessage::TerminalSessionResync,
+            ClientMessage::TerminalSessionDetach {
+                code: TerminalSessionCloseCode::HelperHeartbeatExpired,
+            },
+        ];
+        for message in messages {
+            let encoded =
+                bincode::serde::encode_to_vec(&message, bincode::config::standard()).unwrap();
+            let (decoded, _): (ClientMessage, _) =
+                bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+            assert_eq!(message, decoded);
+        }
+
+        let messages = [
+            ServerMessage::TerminalSessionReady {
+                mode: TerminalSessionMode::Control,
+                effective_lease_ms: Some(20_000),
+            },
+            ServerMessage::TerminalSessionHeartbeatAck { nonce: 42 },
+            ServerMessage::TerminalSessionClosed {
+                code: TerminalSessionCloseCode::OwnedByOther,
+                reason: Some("controller exists".into()),
+            },
+        ];
+        for message in messages {
+            let encoded =
+                bincode::serde::encode_to_vec(&message, bincode::config::standard()).unwrap();
+            let (decoded, _): (ServerMessage, _) =
+                bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+            assert_eq!(message, decoded);
+        }
     }
 
     #[test]

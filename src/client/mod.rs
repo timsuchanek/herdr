@@ -47,6 +47,8 @@ use crate::protocol::{
     ClientMessage, NotifyKind, RenderEncoding, ServerMessage, MAX_FRAME_SIZE,
     MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
 };
+
+mod terminal_session;
 use crate::server::socket_paths::client_socket_path;
 
 static RECEIVED_KITTY_GRAPHICS_IDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
@@ -947,10 +949,30 @@ pub fn run_terminal_attach(_terminal_id: String, _takeover: bool) -> io::Result<
 }
 
 /// Runs a read-only terminal session observer and prints one JSON envelope per frame.
-pub fn run_terminal_session_observe(target: String, cols: u16, rows: u16) -> io::Result<()> {
+pub fn run_terminal_session_observe(
+    target: String,
+    lease_ms: Option<u64>,
+    cols: u16,
+    rows: u16,
+) -> io::Result<()> {
     let mut stream =
         connect_terminal_session_stream(target.clone(), cols, rows, "observing terminal session")?;
-    write_to_server(&mut stream, &ClientMessage::ObserveTerminal { target })?;
+    write_to_server(
+        &mut stream,
+        &ClientMessage::ObserveTerminal { target, lease_ms },
+    )?;
+    if let Some(requested_ms) = lease_ms {
+        let liveness = terminal_session::SessionLiveness::new(stream.try_clone()?, requested_ms);
+        let (output_ack_tx, output_ack_rx) = std::sync::mpsc::channel();
+        spawn_terminal_session_input(
+            stream.try_clone()?,
+            Some(liveness.clone()),
+            Some(output_ack_tx),
+            false,
+        );
+        liveness.spawn_watchdog();
+        return terminal_session::write_leased_output(stream, liveness, output_ack_rx);
+    }
     write_terminal_session_output(stream)
 }
 
@@ -958,6 +980,8 @@ pub fn run_terminal_session_observe(target: String, cols: u16, rows: u16) -> io:
 pub fn run_terminal_session_control(
     target: String,
     takeover: bool,
+    controller_id: Option<String>,
+    lease_ms: Option<u64>,
     cols: u16,
     rows: u16,
 ) -> io::Result<()> {
@@ -969,11 +993,43 @@ pub fn run_terminal_session_control(
     )?;
     write_to_server(
         &mut stream,
-        &ClientMessage::ControlTerminal { target, takeover },
+        &ClientMessage::ControlTerminal {
+            target,
+            takeover,
+            controller_id,
+            lease_ms,
+        },
     )?;
 
-    let mut write_stream = stream.try_clone()?;
-    let _input_thread = std::thread::spawn(move || {
+    let liveness = match lease_ms {
+        Some(requested_ms) => Some(terminal_session::SessionLiveness::new(
+            stream.try_clone()?,
+            requested_ms,
+        )),
+        None => None,
+    };
+    let (output_ack_tx, output_ack_rx) = std::sync::mpsc::channel();
+    spawn_terminal_session_input(
+        stream.try_clone()?,
+        liveness.clone(),
+        liveness.as_ref().map(|_| output_ack_tx),
+        true,
+    );
+    if let Some(liveness) = liveness {
+        liveness.spawn_watchdog();
+        terminal_session::write_leased_output(stream, liveness, output_ack_rx)
+    } else {
+        write_terminal_session_output(stream)
+    }
+}
+
+fn spawn_terminal_session_input(
+    mut write_stream: LocalStream,
+    liveness: Option<terminal_session::SessionLiveness>,
+    output_ack_tx: Option<std::sync::mpsc::Sender<terminal_session::OutputAck>>,
+    allow_control: bool,
+) {
+    std::thread::spawn(move || {
         let stdin = io::stdin();
         for line in stdin.lock().lines() {
             let Ok(line) = line else {
@@ -982,23 +1038,57 @@ pub fn run_terminal_session_control(
             if line.trim().is_empty() {
                 continue;
             }
+            if let Some(ack) = terminal_session::output_ack_from_json(&line) {
+                if let Some(output_ack_tx) = &output_ack_tx {
+                    let _ = output_ack_tx.send(ack);
+                }
+                continue;
+            }
             match terminal_control_command_from_json(&line) {
                 Ok(message) => {
-                    let release = matches!(message, ClientMessage::Detach);
-                    if write_to_server(&mut write_stream, &message).is_err() {
-                        return;
+                    let permitted = allow_control
+                        || matches!(
+                            message,
+                            ClientMessage::TerminalSessionHeartbeat { .. }
+                                | ClientMessage::TerminalSessionResync
+                                | ClientMessage::Detach
+                        );
+                    if !permitted {
+                        continue;
                     }
-                    if release {
+                    if matches!(message, ClientMessage::TerminalSessionHeartbeat { .. }) {
+                        if let Some(state) = &liveness {
+                            state.received_heartbeat();
+                        }
+                    }
+                    let release = matches!(message, ClientMessage::Detach);
+                    let result = if let Some(state) = &liveness {
+                        if matches!(message, ClientMessage::Detach) {
+                            state.send(&ClientMessage::TerminalSessionDetach {
+                                code: crate::protocol::TerminalSessionCloseCode::Detached,
+                            })
+                        } else {
+                            state.send(&message)
+                        }
+                    } else {
+                        write_to_server(&mut write_stream, &message)
+                    };
+                    if result.is_err() || release {
                         return;
                     }
                 }
-                Err(err) => eprintln!("herdr: terminal session control input ignored: {err}"),
+                Err(err) => eprintln!("herdr: terminal session input ignored: {err}"),
             }
         }
-        let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
+        if let Some(state) = &liveness {
+            state.best_effort_send(&ClientMessage::TerminalSessionDetach {
+                code: crate::protocol::TerminalSessionCloseCode::HelperStdinClosed,
+            });
+            std::process::exit(0);
+        } else {
+            let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
+        }
     });
-
-    write_terminal_session_output(stream)
 }
 
 fn connect_terminal_session_stream(
@@ -1117,6 +1207,10 @@ enum TerminalControlCommand {
     },
     #[serde(rename = "terminal.release")]
     Release {},
+    #[serde(rename = "terminal.heartbeat")]
+    Heartbeat { nonce: u64 },
+    #[serde(rename = "terminal.resync")]
+    Resync {},
 }
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -1201,6 +1295,10 @@ fn terminal_control_command_from_json(raw: &str) -> Result<ClientMessage, String
             })
         }
         TerminalControlCommand::Release {} => Ok(ClientMessage::Detach),
+        TerminalControlCommand::Heartbeat { nonce } => {
+            Ok(ClientMessage::TerminalSessionHeartbeat { nonce })
+        }
+        TerminalControlCommand::Resync {} => Ok(ClientMessage::TerminalSessionResync),
     }
 }
 
@@ -1878,6 +1976,11 @@ async fn run_client_loop(
                     } else {
                         prefix_input_source.restore();
                     }
+                }
+                ServerMessage::TerminalSessionReady { .. }
+                | ServerMessage::TerminalSessionHeartbeatAck { .. }
+                | ServerMessage::TerminalSessionClosed { .. } => {
+                    debug!("received terminal-session-only message in app client");
                 }
                 ServerMessage::Welcome { .. } => {
                     debug!("received unexpected Welcome in main loop");

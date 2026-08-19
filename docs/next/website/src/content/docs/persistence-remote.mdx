@@ -152,6 +152,21 @@ base64 bytes, `terminal.resize` changes the controller viewport,
 `terminal.scroll` scrolls the attached viewport, and `terminal.release` closes
 the controller. Only one controller owns input and resize at a time.
 
+Reconnect-capable bridges should provide a stable controller identity and a
+lease, then send idle heartbeats:
+
+```bash
+herdr terminal session control w1:p1 --controller-id "$CONTROLLER_ID" --lease-ms 20000 --cols 120 --rows 40
+```
+
+Leased streams announce acquisition with `terminal.ready`, acknowledge
+`terminal.heartbeat` nonces, split large frames into bounded chunks, and close
+with machine-readable reason codes. Consumers acknowledge every received chunk
+with `terminal.output_ack`, keeping at most one chunk ahead of priority control
+messages. A new connection with the same non-empty
+controller identity atomically replaces its stale predecessor; a different
+controller remains protected unless takeover is explicit.
+
 ## Single-process escape hatch
 
 Use `--no-session` to run Herdr without the background server/client split:

@@ -13,6 +13,7 @@ pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>
         "agent-manifests" => server_agent_manifests(&args[1..]).map(Some),
         "update-agent-manifests" => server_update_agent_manifests(&args[1..]).map(Some),
         "reload-agent-manifests" => server_reload_agent_manifests(&args[1..]).map(Some),
+        "terminal-sessions" => server_terminal_sessions(&args[1..]).map(Some),
         "help" | "--help" | "-h" => {
             print_server_help();
             Ok(Some(0))
@@ -22,6 +23,39 @@ pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>
             Ok(Some(2))
         }
     }
+}
+
+fn server_terminal_sessions(args: &[String]) -> std::io::Result<i32> {
+    let json = match args {
+        [] => false,
+        [flag] if flag == "--json" => true,
+        _ => {
+            eprintln!("usage: herdr server terminal-sessions [--json]");
+            return Ok(2);
+        }
+    };
+    let response = super::send_request(&Request {
+        id: "cli:server:terminal-sessions".into(),
+        method: Method::TerminalSessionList(EmptyParams::default()),
+    })?;
+    if json || response.get("error").is_some() {
+        return super::print_response(&response);
+    }
+    let Some(sessions) = response["result"]["sessions"].as_array() else {
+        return Ok(0);
+    };
+    for session in sessions {
+        println!(
+            "{}\t{}\tcontroller={}\tlease={}ms\tremaining={}ms\tlast={}",
+            session["terminal_id"].as_str().unwrap_or("-"),
+            session["mode"].as_str().unwrap_or("-"),
+            session["controller_id_hash"].as_str().unwrap_or("none"),
+            session["effective_lease_ms"].as_u64().unwrap_or(0),
+            session["remaining_lease_ms"].as_u64().unwrap_or(0),
+            session["last_transition_code"].as_str().unwrap_or("none"),
+        );
+    }
+    Ok(0)
 }
 
 fn server_stop(args: &[String]) -> std::io::Result<i32> {
@@ -261,6 +295,9 @@ fn print_server_help() {
     eprintln!("  herdr server agent-manifests [--json]  show agent detection manifest status");
     eprintln!("  herdr server update-agent-manifests [--json]  fetch and reload agent detection manifests");
     eprintln!("  herdr server reload-agent-manifests  reload agent detection manifests in the running server");
+    eprintln!(
+        "  herdr server terminal-sessions [--json]  show terminal session ownership and leases"
+    );
 }
 
 #[cfg(test)]

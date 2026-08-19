@@ -89,9 +89,10 @@ herdr server reload-config
 herdr server agent-manifests [--json]
 herdr server update-agent-manifests [--json]
 herdr server reload-agent-manifests
+herdr server terminal-sessions [--json]
 ```
 
-`herdr server` runs the headless server explicitly. Use it for supervised or service-style setups. `reload-config` applies reloadable settings without restarting panes. `agent-manifests` shows the active agent detection manifest sources, cached remote versions, and last remote update results. `update-agent-manifests` fetches remote manifest updates immediately, reloads them into the running server, and prints the updated manifest status; pass `--json` for the raw status response. `reload-agent-manifests` reloads agent detection manifests into the running server after local override edits.
+`herdr server` runs the headless server explicitly. Use it for supervised or service-style setups. `reload-config` applies reloadable settings without restarting panes. `agent-manifests` shows the active agent detection manifest sources, cached remote versions, and last remote update results. `update-agent-manifests` fetches remote manifest updates immediately, reloads them into the running server, and prints the updated manifest status; pass `--json` for the raw status response. `reload-agent-manifests` reloads agent detection manifests after local override edits. `terminal-sessions` reports active controller and observer leases without exposing raw controller identities.
 
 ## Notifications
 
@@ -323,8 +324,8 @@ Use `pane send-text`, `pane send-keys`, `pane run`, and `terminal attach` for or
 
 ```bash
 herdr terminal attach <terminal_id> [--takeover]
-herdr terminal session control <target> [--takeover] [--cols N] [--rows N]
-herdr terminal session observe <target> [--cols N] [--rows N]
+herdr terminal session control <target> [--takeover] [--controller-id ID] [--lease-ms N] [--cols N] [--rows N]
+herdr terminal session observe <target> [--lease-ms N] [--cols N] [--rows N]
 herdr terminal title set <title>
 herdr terminal title clear
 ```
@@ -336,6 +337,15 @@ terminal, or agent target. It prints the same newline-delimited
 newline-delimited JSON commands on stdin: `terminal.input`, `terminal.resize`,
 `terminal.scroll`, and `terminal.release`. One controller can own a terminal at
 a time; use `--takeover` to replace it.
+Bridges can opt into reconnect-safe sessions with both `--controller-id` and
+`--lease-ms`. The server returns `terminal.ready`, acknowledges
+`terminal.heartbeat` commands, and emits machine-readable `terminal.closed`
+codes. Frames use interruptible `terminal.frame.start`, `.chunk`, and `.end`
+envelopes for leased sessions. After consuming each chunk, send
+`{"type":"terminal.output_ack","seq":N,"index":N}`; the helper keeps exactly
+one chunk in flight so heartbeat acknowledgements cannot sit behind frame
+backlog. Omitting the new flags preserves the legacy
+stream format and ownership behavior.
 `terminal session observe` opens a read-only live terminal stream for a pane,
 terminal, or agent target. It prints newline-delimited JSON `terminal.frame`
 records with base64-encoded ANSI bytes, then a `terminal.closed` record when

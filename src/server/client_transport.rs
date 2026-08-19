@@ -319,7 +319,10 @@ pub(crate) enum ServerEvent {
         writer: ClientWriter,
     },
     /// A client sent an input message.
-    ClientInput { client_id: u64, data: Vec<u8> },
+    ClientInput {
+        client_id: u64,
+        data: Vec<u8>,
+    },
     /// A client reported the one armed Kitty regular-file response.
     GraphicsTransmissionResult {
         client_id: u64,
@@ -362,12 +365,29 @@ pub(crate) enum ServerEvent {
         takeover: bool,
     },
     /// A client requested read-only observation of one terminal.
-    ClientObserveTerminal { client_id: u64, target: String },
+    ClientObserveTerminal {
+        client_id: u64,
+        target: String,
+        lease_ms: Option<u64>,
+    },
     /// A client requested writable control of one terminal.
     ClientControlTerminal {
         client_id: u64,
         target: String,
         takeover: bool,
+        controller_id: Option<String>,
+        lease_ms: Option<u64>,
+    },
+    ClientTerminalSessionHeartbeat {
+        client_id: u64,
+        nonce: u64,
+    },
+    ClientTerminalSessionResync {
+        client_id: u64,
+    },
+    ClientTerminalSessionDetach {
+        client_id: u64,
+        code: crate::protocol::TerminalSessionCloseCode,
     },
     /// A direct terminal attach client requested scrollback movement.
     ClientAttachScroll {
@@ -388,11 +408,17 @@ pub(crate) enum ServerEvent {
         cell_height_px: u32,
     },
     /// A client detached gracefully.
-    ClientDetach { client_id: u64 },
+    ClientDetach {
+        client_id: u64,
+    },
     /// A client connection was lost.
-    ClientDisconnected { client_id: u64 },
+    ClientDisconnected {
+        client_id: u64,
+    },
     /// A client writer drained its render slot and can accept another render.
-    ClientWriterDrained { client_id: u64 },
+    ClientWriterDrained {
+        client_id: u64,
+    },
     /// Ctrl+C or external shutdown signal received.
     QuitSignal,
 }
@@ -884,15 +910,33 @@ fn client_read_loop(
                     break;
                 }
             },
-            ClientMessage::ObserveTerminal { target } => {
-                ServerEvent::ClientObserveTerminal { client_id, target }
-            }
-            ClientMessage::ControlTerminal { target, takeover } => {
-                ServerEvent::ClientControlTerminal {
+            ClientMessage::ObserveTerminal { target, lease_ms } => {
+                ServerEvent::ClientObserveTerminal {
                     client_id,
                     target,
-                    takeover,
+                    lease_ms,
                 }
+            }
+            ClientMessage::ControlTerminal {
+                target,
+                takeover,
+                controller_id,
+                lease_ms,
+            } => ServerEvent::ClientControlTerminal {
+                client_id,
+                target,
+                takeover,
+                controller_id,
+                lease_ms,
+            },
+            ClientMessage::TerminalSessionHeartbeat { nonce } => {
+                ServerEvent::ClientTerminalSessionHeartbeat { client_id, nonce }
+            }
+            ClientMessage::TerminalSessionResync => {
+                ServerEvent::ClientTerminalSessionResync { client_id }
+            }
+            ClientMessage::TerminalSessionDetach { code } => {
+                ServerEvent::ClientTerminalSessionDetach { client_id, code }
             }
             ClientMessage::GraphicsTransmissionResult {
                 transfer_id,
